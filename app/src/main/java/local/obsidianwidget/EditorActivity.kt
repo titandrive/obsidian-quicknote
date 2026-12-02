@@ -691,13 +691,25 @@ class EditorActivity : ComponentActivity() {
         LaunchedEffect(loaded) { if (loaded) focus.requestFocus() }
         // The line being typed on stays in view, clear of the toolbar, as the text, the cursor or
         // the room for the note (the keyboard opening, the toolbar showing) changes.
-        LaunchedEffect(value.text, value.selection, layout, scroll.viewportSize) {
+        // While a table cell is being edited it's that cell instead: the note's own cursor is
+        // elsewhere, often far up, and following it scrolled away from the table on every change.
+        LaunchedEffect(value.text, value.selection, layout, scroll.viewportSize, cellEdit) {
             val l = layout ?: return@LaunchedEffect
             if (!loaded || scrollToCursor || scroll.viewportSize == 0) return@LaunchedEffect
-            val rect = l.getCursorRect(preview.toShown(value.selection.end).coerceIn(0, l.layoutInput.text.length))
             val margin = with(density) { 8.dp.toPx() }
-            val top = rect.top + padTop - margin
-            val bottom = rect.bottom + padTop + margin
+            val e = cellEdit
+            val top: Float
+            val bottom: Float
+            if (e != null) {
+                val g = grids.firstOrNull { it.table.start == e.table } ?: return@LaunchedEffect
+                val y = (gridTop(l, value.text, preview, g, padTop) ?: return@LaunchedEffect) + g.hs.take(e.row).sum()
+                top = y - margin
+                bottom = y + g.hs.getOrElse(e.row) { 0 } + margin
+            } else {
+                val rect = l.getCursorRect(preview.toShown(value.selection.end).coerceIn(0, l.layoutInput.text.length))
+                top = rect.top + padTop - margin
+                bottom = rect.bottom + padTop + margin
+            }
             when {
                 bottom > scroll.value + scroll.viewportSize -> scroll.scrollTo((bottom - scroll.viewportSize).toInt())
                 top < scroll.value -> scroll.scrollTo(top.toInt().coerceAtLeast(0))
