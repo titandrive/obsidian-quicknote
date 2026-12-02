@@ -42,14 +42,20 @@ class LivePreview(
     private val tableRules: Set<Int> = emptySet(),
     /** Source mode: the markdown as written, unstyled; folding still works. */
     private val source: Boolean = false,
+    /**
+     * How wide Task Resetter's button for a marker is drawn, in ems of body text: its marker is
+     * hidden, but for room that wide, where the editor draws the button.
+     */
+    private val buttonWidth: (Markdown.Marker) -> Float = { 0f },
 ) : VisualTransformation {
 
     override fun filter(text: AnnotatedString): TransformedText {
         val shown = annotate(text.text)
         val cut = removed
+        val marks = ends
         return TransformedText(shown, object : OffsetMapping {
-            override fun originalToTransformed(offset: Int) = toShown(cut, offset)
-            override fun transformedToOriginal(offset: Int) = toText(cut, offset)
+            override fun originalToTransformed(offset: Int) = toShown(cut, marks, offset)
+            override fun transformedToOriginal(offset: Int) = toText(cut, marks, offset)
         })
     }
 
@@ -59,11 +65,31 @@ class LivePreview(
      */
     @Volatile private var removed = IntArray(0)
 
+    /**
+     * The ends of lines right before a heading's space, where an invisible character is put in
+     * (only in what's shown): at that point of the text with folded lines left out. The space is
+     * the line break after it made a short paragraph of its own, and the cursor at the end of the
+     * line would be drawn at that paragraph's start, below the line; before the character, it's
+     * drawn on the line.
+     */
+    @Volatile private var ends = IntArray(0)
+
     /** Where [offset] in the text is in what's shown; inside folded lines, where they were. */
-    fun toShown(offset: Int) = toShown(removed, offset)
+    fun toShown(offset: Int) = toShown(removed, ends, offset)
 
     /** Where [offset] in what's shown is in the text. */
-    fun toText(offset: Int) = toText(removed, offset)
+    fun toText(offset: Int) = toText(removed, ends, offset)
+
+    private fun toShown(cut: IntArray, marks: IntArray, offset: Int): Int {
+        val c = toShown(cut, offset)
+        return c + marks.count { it < c }
+    }
+
+    private fun toText(cut: IntArray, marks: IntArray, offset: Int): Int {
+        var c = offset
+        for ((k, at) in marks.withIndex()) if (at + k < offset) c-- else break
+        return toText(cut, c)
+    }
 
     private fun toShown(cut: IntArray, offset: Int): Int {
         var shift = 0
@@ -107,10 +133,15 @@ class LivePreview(
     /** The lines given space above them (headings after text), as last annotated: their text sits at the bottom of the line. */
     val gaps = HashSet<Int>()
 
+    /** Task Resetter's buttons drawn in place of their markers, as last annotated: each marker's offset in the text, and it read. */
+    @Volatile var buttons: List<Pair<Int, Markdown.Marker>> = emptyList()
+
     fun annotate(text: String): AnnotatedString {
         val lines = text.split('\n')
         val out = AnnotatedString.Builder(text.length)
         val cut = ArrayList<Int>()
+        val marks = ArrayList<Int>()
+        val shownButtons = ArrayList<Pair<Int, Markdown.Marker>>()
         // Each shown line's paragraph styles (callouts), applied once its line break is in, so they
         // take it in: one that stopped short left the break a paragraph of its own, an empty line.
         gaps.clear()
@@ -137,14 +168,20 @@ class LivePreview(
                 if (cut.isNotEmpty() && cut.last() == offset) cut[cut.lastIndex] = to else { cut.add(offset); cut.add(to) }
                 if (i == lines.lastIndex && cut[cut.lastIndex - 1] > 0) cut[cut.lastIndex - 1]--
             } else {
-                // The line break before this line, which belongs to the line shown before it.
-                if (shownAny) out.append('\n')
                 // Space above a heading with text right before it, as Obsidian (and the widget) has:
                 // the line break before it made a short line of its own. (A break at the edge of a
                 // paragraph with a style of its own shows as an empty line that paragraph's height;
                 // here that's the point.) Not after a line with styles of its own, a callout's say.
                 val level = if (!source && tableRows[i] == null && ctx.fence == null && !ctx.frontMatter && Markdown.HEADING.matches(line)) line.takeWhile { it == '#' }.length else 0
-                if (level > 0 && shownAny && !lastBlank && pending.isEmpty()) {
+                val gapped = level > 0 && shownAny && !lastBlank && pending.isEmpty()
+                // The cursor at the end of the line before stays on it: see [ends].
+                if (gapped) {
+                    marks.add(out.length - marks.size)
+                    out.append('\u200B')
+                }
+                // The line break before this line, which belongs to the line shown before it.
+                if (shownAny) out.append('\n')
+                if (gapped) {
                     out.addStyle(
                         ParagraphStyle(
                             // It shows as two lines of this height.
@@ -171,6 +208,17 @@ class LivePreview(
                     pending = listOf(AnnotatedString.Range(ParagraphStyle(lineHeight = rowHeight, lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None)), 0, 0))
                 } else {
                     out.append(AnnotatedString(styled.text.text, styled.text.spanStyles))
+                    // Task Resetter's markers drawn as its buttons, as in Obsidian, except while the
+                    // cursor is in one: the marker hidden but its "[", made as wide as the button.
+                    if (ctx.fence == null && !ctx.frontMatter) for ((m, mk) in resetMarkers(line)) {
+                        if (cursorCol in m.range.first..m.range.last + 1) continue
+                        out.addStyle(hidden, pendingStart + m.range.first + 1, pendingStart + m.range.last + 1)
+                        out.addStyle(
+                            SpanStyle(color = Color.Transparent, fontSize = baseSp.sp, letterSpacing = buttonWidth(mk).em),
+                            pendingStart + m.range.first, pendingStart + m.range.first + 1,
+                        )
+                        shownButtons.add(offset + m.range.first to mk)
+                    }
                     if (raw.length > line.length) out.append("\r")
                     pending = styled.text.paragraphStyles
                 }
@@ -181,7 +229,18 @@ class LivePreview(
         }
         for (ps in pending) out.addStyle(ps.item, pendingStart + ps.start, out.length)
         removed = cut.toIntArray()
+        ends = marks.toIntArray()
+        buttons = shownButtons
         return out.toAnnotatedString()
+    }
+
+    /** Task Resetter's markers in [line], outside `inline code`, each read. */
+    private fun resetMarkers(line: String): List<Pair<MatchResult, Markdown.Marker>> {
+        if (!line.contains("reset-tasks", ignoreCase = true)) return emptyList()
+        return Markdown.RESET_MARK.findAll(line).mapNotNull { m ->
+            if (line.substring(0, m.range.first).count { it == '`' } % 2 == 1) null
+            else Markdown.marker(m)?.let { m to it }
+        }.toList()
     }
 
     /** A table cell's text styled for drawing: inline formatting, markup hidden; the header's bold. */
